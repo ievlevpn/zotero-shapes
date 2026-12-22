@@ -36,13 +36,35 @@ const STYLE = `
 #${ID} .zs-swatch { min-width: 18px; width: 18px; height: 18px; padding: 0; border-radius: 50%;
 	box-shadow: inset 0 0 0 1px rgba(0,0,0,.15); }
 #${ID} .zs-swatch[aria-pressed=true] { box-shadow: 0 0 0 2px var(--material-toolbar, Canvas), 0 0 0 3.5px currentColor; }
-#${ID} select { height: 24px; font: inherit; color: inherit; background: none; border-radius: 4px;
-	border: 1px solid var(--fill-quinary, color-mix(in srgb, CanvasText 20%, Canvas)); }
+#${ID} .zs-select-wrap { position: relative; display: inline-flex; }
+#${ID} .zs-select-btn { height: 24px; padding: 0 6px; gap: 4px; font: inherit; color: inherit; background: none; border-radius: 4px;
+	border: 1px solid var(--fill-quinary, color-mix(in srgb, CanvasText 20%, Canvas)); white-space: nowrap; }
+#${ID} .zs-select-btn:disabled { opacity: .45; }
+#${ID} .zs-select-menu { display: none; position: absolute; top: calc(100% + 3px); left: 0; min-width: 100%; z-index: 100001;
+	padding: 3px; border-radius: 6px; background: var(--material-toolbar, Canvas); color: var(--fill-primary, CanvasText);
+	border: 1px solid var(--fill-quinary, color-mix(in srgb, CanvasText 22%, Canvas)); box-shadow: 0 6px 16px rgba(0,0,0,.22); }
+#${ID} .zs-select-menu[data-open=true] { display: flex; flex-direction: column; }
+#${ID} .zs-select-item { display: flex; justify-content: flex-start; width: 100%; height: 24px; padding: 0 8px; white-space: nowrap; text-align: left; }
+#${ID} .zs-select-item[aria-checked=true] { font-weight: 600; background: var(--fill-quarternary, color-mix(in srgb, CanvasText 14%, Canvas)); }
 #${ID} .zs-sep { width: 1px; align-self: stretch; margin: 2px 3px; background: var(--fill-quinary, color-mix(in srgb, CanvasText 18%, Canvas)); }
 `;
 
+interface CustomSelect {
+	wrap: HTMLDivElement;
+	btn: HTMLButtonElement;
+	label: HTMLSpanElement;
+	menu: HTMLDivElement;
+	options: Array<[string, string]>;
+	value: string;
+	setOptions: () => void;
+}
+
 export class Palette {
 	private el: HTMLDivElement;
+	private selects = new Map<string, CustomSelect>();
+	private onDocClick = (ev: Event) => {
+		if (!this.el.contains(ev.target as Node)) this.closeMenus();
+	};
 
 	constructor(
 		private doc: Document,
@@ -62,12 +84,20 @@ export class Palette {
 		this.el.setAttribute("aria-label", "Shapes");
 		this.build();
 		doc.body.append(this.el);
+		doc.addEventListener("click", this.onDocClick, true);
 		this.place();
 	}
 
 	destroy() {
+		this.doc.removeEventListener("click", this.onDocClick, true);
 		this.el.remove();
 		this.doc.getElementById(STYLE_ID)?.remove();
+	}
+
+	private closeMenus(except?: HTMLDivElement) {
+		for (const sel of this.selects.values()) {
+			if (sel.menu !== except) sel.menu.dataset.open = "false";
+		}
 	}
 
 	/** Under the reader's toolbar, centred over the pages. */
@@ -149,18 +179,71 @@ export class Palette {
 	}
 
 	private select(key: string, title: string, options: Array<[string, string]>, onChange: (v: string) => void) {
-		const select = this.doc.createElement("select");
-		select.dataset.key = key;
-		select.title = title;
-		select.setAttribute("aria-label", title);
-		for (const [value, label] of options) {
-			const option = this.doc.createElement("option");
-			option.value = value;
-			option.textContent = label;
-			select.append(option);
-		}
-		select.addEventListener("change", () => onChange(select.value));
-		return select;
+		const wrap = this.doc.createElement("div");
+		wrap.className = "zs-select-wrap";
+		wrap.dataset.key = key;
+
+		const btn = this.doc.createElement("button");
+		btn.type = "button";
+		btn.className = "zs-select-btn";
+		btn.dataset.key = key;
+		btn.title = title;
+		btn.setAttribute("aria-label", title);
+		btn.setAttribute("aria-haspopup", "menu");
+
+		const label = this.doc.createElement("span");
+		const caret = this.doc.createElement("span");
+		caret.textContent = "▾";
+		caret.style.opacity = "0.7";
+		btn.append(label, caret);
+
+		const menu = this.doc.createElement("div");
+		menu.className = "zs-select-menu";
+		menu.setAttribute("role", "menu");
+		menu.dataset.open = "false";
+
+		const entry: CustomSelect = {
+			wrap,
+			btn,
+			label,
+			menu,
+			options: [...options],
+			value: options[0]?.[0] ?? "",
+			setOptions: () => {
+				const active = entry.options.find(([v]) => v === entry.value);
+				label.textContent = active ? active[1] : entry.value;
+				menu.replaceChildren();
+				for (const [val, text] of entry.options) {
+					const item = this.doc.createElement("button");
+					item.type = "button";
+					item.className = "zs-select-item";
+					item.setAttribute("role", "menuitemradio");
+					item.setAttribute("aria-checked", String(val === entry.value));
+					item.dataset.value = val;
+					item.textContent = text;
+					item.addEventListener("click", (ev) => {
+						ev.stopPropagation();
+						entry.value = val;
+						this.closeMenus();
+						onChange(val);
+					});
+					menu.append(item);
+				}
+			},
+		};
+
+		btn.addEventListener("click", (ev) => {
+			ev.stopPropagation();
+			if (btn.disabled) return;
+			const nextOpen = menu.dataset.open !== "true";
+			this.closeMenus(menu);
+			menu.dataset.open = String(nextOpen);
+		});
+
+		this.selects.set(key, entry);
+		entry.setOptions();
+		wrap.append(btn, menu);
+		return wrap;
 	}
 
 	/** Show the current settings. */
@@ -172,22 +255,21 @@ export class Palette {
 		for (const b of Array.from(this.el.querySelectorAll<HTMLElement>("[data-color]"))) {
 			b.setAttribute("aria-pressed", String(b.dataset.color === style.color));
 		}
-		const value = (key: string, v: string, label = `${v} pt`) => {
-			const select = this.el.querySelector<HTMLSelectElement>(`select[data-key=${key}]`);
-			if (!select) return select;
+		const setSelect = (key: string, v: string, disabled: boolean, label = `${v} pt`) => {
+			const sel = this.selects.get(key);
+			if (!sel) return;
 			// A value set by hand in the pref, not on the list, still shows.
-			if (!Array.from(select.options).some((o) => o.value === v)) {
-				const option = this.doc.createElement("option");
-				option.value = v;
-				option.textContent = label;
-				select.append(option);
+			if (!sel.options.some(([val]) => val === v)) {
+				sel.options.push([v, label]);
 			}
-			select.value = v;
-			return select;
+			sel.value = v;
+			sel.btn.disabled = disabled;
+			if (disabled) sel.menu.dataset.open = "false";
+			sel.setOptions();
 		};
-		value("width", String(style.width));
-		value("dash", style.dash)!.disabled = style.width === 0;
-		value("heads", style.heads)!.disabled = tool === "rect" || tool === "ellipse" || style.width === 0;
-		value("fill", style.fill ?? "", `Fill: ${style.fill}`)!.disabled = tool === "line";
+		setSelect("width", String(style.width), false);
+		setSelect("dash", style.dash, style.width === 0);
+		setSelect("heads", style.heads, tool === "rect" || tool === "ellipse" || style.width === 0);
+		setSelect("fill", style.fill ?? "", tool === "line", `Fill: ${style.fill}`);
 	}
 }

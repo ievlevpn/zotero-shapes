@@ -528,9 +528,9 @@ test("in a reader: palette choices apply and are saved; Escape ends drawing", ()
 	const palette = owin.document.getElementById("zotero-shapes-palette");
 	palette.querySelector('[data-tool="rect"]').click();
 	palette.querySelector('[data-color="#ff6666"]').click();
-	const fill = palette.querySelector('select[data-key="fill"]');
-	fill.value = "#ff6666";
-	fill.dispatchEvent(new owin.Event("change"));
+	const fillWrap = palette.querySelector('.zs-select-wrap[data-key="fill"]');
+	fillWrap.querySelector(".zs-select-btn").click();
+	fillWrap.querySelector('.zs-select-item[data-value="#ff6666"]').click();
 	assert.equal(JSON.parse(saved.at(-1)).style.fill, "#ff6666");
 	assert.equal(JSON.parse(saved.at(-1)).tool, "rect");
 
