@@ -5,16 +5,16 @@
  * outline it cannot hide behind, is a second one: an annotation has a single
  * colour and a single width.
  */
-import { ellipse, rectangle, smoothCurve } from "./curves";
+import { ellipse, rectangle, roundedRectangle, smoothCurve } from "./curves";
 import { dashPath, slice } from "./dash";
 import { fillRings } from "./fill";
 import { add, dist, normal, pathLength, Point, scale, sub, unit } from "./vec";
 
-export type ShapeKind = "line" | "polyline" | "curve" | "rect" | "ellipse";
+export type ShapeKind = "line" | "arrow" | "polyline" | "curve" | "rect" | "ellipse";
 
 export type Shape = {
 	kind: ShapeKind;
-	/** line, rect, ellipse: two corners. polyline, curve: every vertex. */
+	/** line, arrow, rect, ellipse: two corners. polyline, curve: every vertex. */
 	points: Point[];
 	closed?: boolean;
 };
@@ -29,20 +29,23 @@ export type Style = {
 	dash: Dash;
 	/** Fill colour, or null. Only closed shapes are filled. */
 	fill: string | null;
-	/** Arrowheads, on open shapes. */
+	/** Arrowheads, on open shapes (polyline/curve; arrow tool always has end or both). */
 	heads: Heads;
+	/** Rounded corners on rectangles. */
+	rounded?: boolean;
 };
 
 export type InkPart = { color: string; width: number; paths: Point[][] };
 
 /** The path a shape traces, and whether it closes on itself. */
-export function trace(shape: Shape): { path: Point[]; closed: boolean } {
+export function trace(shape: Shape, style?: Pick<Style, "rounded">): { path: Point[]; closed: boolean } {
 	const [a, b] = shape.points;
 	switch (shape.kind) {
 		case "line":
+		case "arrow":
 			return { path: [a, b], closed: false };
 		case "rect":
-			return { path: rectangle(a, b), closed: true };
+			return { path: style?.rounded ? roundedRectangle(a, b) : rectangle(a, b), closed: true };
 		case "ellipse":
 			return { path: ellipse(a, b), closed: true };
 		case "polyline":
@@ -60,7 +63,7 @@ export function dashPattern(dash: Dash, width: number): [number, number] | null 
 }
 
 export function toInk(shape: Shape, style: Style): InkPart[] {
-	const { path, closed } = trace(shape);
+	const { path, closed } = trace(shape, style);
 	if (path.length < 2) return [];
 	const parts: InkPart[] = [];
 	const stroke: Point[][] = [];
@@ -83,9 +86,15 @@ export function toInk(shape: Shape, style: Style): InkPart[] {
 
 	if (w > 0) {
 		let line = path;
-		if (!closed && style.heads !== "none") {
+		const effectiveHeads: Heads =
+			shape.kind === "arrow"
+				? (style.heads === "both" ? "both" : "end")
+				: shape.kind === "line"
+					? style.heads
+					: style.heads;
+		if (!closed && effectiveHeads !== "none") {
 			const h = headLength(w);
-			const ends = style.heads === "both" ? [true, false] : [true];
+			const ends = effectiveHeads === "both" ? [true, false] : [true];
 			// Too short for its heads: draw it plain.
 			if (pathLength(line) > 0.7 * h * ends.length + w) {
 				for (const atEnd of ends) {

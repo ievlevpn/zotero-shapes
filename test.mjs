@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import {
-	cleanSettings, dashPath, darken, Drawing, ellipse, fillRings, formatSortIndex, headLength, inkAnnotations,
-	insideRings, nearest, PdfView, positions, POSITION_BUDGET, rectangle, segmentDist, ShapesController,
-	smoothCurve, snapAngle, snapTargets, squareCorner, toInk, trace,
+	applyTextDefaults, captureTextToolChange, cleanSettings, dashPath, darken, DEFAULTS, Drawing, ellipse, fillRings,
+	formatSortIndex, headLength, inkAnnotations, insideRings, nearest, PdfView, positions, POSITION_BUDGET, rectangle,
+	roundedRectangle, segmentDist, ShapesController, smoothCurve, snapAngle, snapTargets, squareCorner, toInk, trace,
 } from "./build/test-exports.mjs";
 
 let failed = 0;
@@ -428,10 +428,84 @@ test("a shape is kept on its page", () => {
 // --- settings -------------------------------------------------------------------
 
 test("settings from the pref are checked, field by field", () => {
-	const s = cleanSettings({ tool: "ellipse", style: { color: "#ff6666", width: 3, dash: "wavy", fill: "red", heads: "both" } });
-	assert.deepEqual(s, { tool: "ellipse", style: { color: "#ff6666", width: 3, dash: "solid", fill: null, heads: "both" } });
+	const s = cleanSettings({
+		tool: "ellipse",
+		style: { color: "#ff6666", width: 3, dash: "wavy", fill: "red", heads: "both", rounded: true },
+		pinned: false,
+		text: { mode: "remember", color: "#2ea8e5", size: 10 },
+	});
+	assert.deepEqual(s, {
+		tool: "ellipse",
+		style: { color: "#ff6666", width: 3, dash: "solid", fill: null, heads: "both", rounded: true },
+		pinned: false,
+		text: { mode: "remember", color: "#2ea8e5", size: 10 },
+	});
 	assert.equal(cleanSettings("nonsense").tool, "line");
 	assert.equal(cleanSettings({ style: { width: -1 } }).style.width, 2);
+	assert.deepEqual(cleanSettings({}).text, { mode: "fixed", color: "#000000", size: 6 });
+	assert.equal(cleanSettings({ text: { mode: "bogus", size: 999 } }).text.mode, "fixed");
+	assert.equal(cleanSettings({ text: { size: 999 } }).text.size, 6);
+});
+
+test("arrow tool always draws arrowheads, and rounded rectangles curve smoothly inside their box", () => {
+	const [arrowPart] = toInk({ kind: "arrow", points: [[0, 0], [100, 0]] }, style({ heads: "none" }));
+	assert.ok(arrowPart.paths.length > 1, "arrow has arrowhead even when style.heads is none");
+	const [bothPart] = toInk({ kind: "arrow", points: [[0, 0], [100, 0]] }, style({ heads: "both" }));
+	assert.ok(bothPart.paths.length > arrowPart.paths.length, "double-headed arrow adds second head");
+
+	const rr = roundedRectangle([0, 0], [80, 40], 8);
+	assert.ok(rr.length > 16);
+	for (const [x, y] of rr) {
+		assert.ok(x >= -1e-6 && x <= 80 + 1e-6 && y >= -1e-6 && y <= 40 + 1e-6, `out of box: ${x},${y}`);
+	}
+	const [filledRounded] = toInk({ kind: "rect", points: [[0, 0], [80, 40]] }, style({ rounded: true, fill: "#2ea8e5" }));
+	assert.ok(filledRounded.paths.length > 10);
+});
+
+test("Ctrl/Cmd draws rectangles and ellipses from their center", () => {
+	const d = drawing("ellipse");
+	d.down(0, [50, 50]);
+	d.move([70, 60], { center: true });
+	assert.deepEqual(d.preview().shape.points, [[30, 40], [70, 60]]);
+	assert.equal(d.preview().badge, "Center");
+	const done = d.up([70, 60], { shift: true, center: true });
+	assert.deepEqual(done.shape.points, [[30, 30], [70, 70]]);
+});
+
+test("Add Text defaults mutate reader._tools.text in place and capture remember-mode edits", () => {
+	const textTool = { type: "text", color: "#ffd400", size: 14 };
+	const stateUpdates = [];
+	const reader = {
+		_tools: { pointer: { type: "pointer" }, text: textTool },
+		_state: { tool: { type: "pointer" } },
+		_updateState(s) {
+			stateUpdates.push(s);
+			this._state = { ...this._state, ...s };
+		},
+	};
+	assert.equal(applyTextDefaults(reader, DEFAULTS.text), true);
+	assert.strictEqual(reader._tools.text, textTool, "preserves object reference");
+	assert.equal(textTool.color, "#000000");
+	assert.equal(textTool.size, 6);
+	assert.equal(stateUpdates.length, 0, "does not poke _updateState when text tool is inactive");
+
+	// When text tool IS active, applying notifies _updateState.
+	reader._state.tool = textTool;
+	assert.equal(applyTextDefaults(reader, { mode: "fixed", color: "#2ea8e5", size: 10 }), true);
+	assert.equal(stateUpdates.length, 1);
+	assert.equal(textTool.color, "#2ea8e5");
+	assert.equal(textTool.size, 10);
+
+	// Off mode makes no changes.
+	assert.equal(applyTextDefaults(reader, { mode: "off", color: "#ff6666", size: 18 }), false);
+	assert.equal(textTool.size, 10);
+
+	// Capture works only in remember mode.
+	assert.equal(captureTextToolChange(reader, { mode: "fixed", color: "#000000", size: 6 }), null);
+	assert.deepEqual(
+		captureTextToolChange(reader, { mode: "remember", color: "#000000", size: 6 }),
+		{ mode: "remember", color: "#2ea8e5", size: 10 },
+	);
 });
 
 test("preview colours are darkened as the reader darkens ink", () => {
@@ -461,10 +535,20 @@ function fakeReader() {
 		},
 	};
 	const added = [];
+	let undos = 0;
+	let focused = 0;
+	const tools = {
+		pointer: { type: "pointer" },
+		text: { type: "text", color: "#ffd400", size: 14 },
+		highlight: { type: "highlight", color: "#ffd400" },
+		ink: { type: "ink", color: "#2ea8e5", size: 2 },
+	};
 	const reader = {
 		_type: "pdf",
-		_state: { tool: { type: "pointer" }, readOnly: false },
+		_tools: tools,
+		_state: { tool: tools.pointer, readOnly: false },
 		_annotationManager: { addAnnotation: (a) => (added.push(a), a) },
+		_lastView: { focus: () => focused++ },
 		_primaryView: {
 			_iframeWindow: iwin,
 			_annotations: [],
@@ -472,17 +556,22 @@ function fakeReader() {
 			_getPageLabel: () => "1",
 			pointerEventToPosition() {},
 		},
+		undo: () => undos++,
+		redo: () => {},
 		setSelectedAnnotations() {},
 		_updateState(state) {
 			this._state = { ...this._state, ...state };
 		},
 		setTool(params) {
-			this._updateState({ tool: { type: params.type } });
+			let tool = this._state.tool;
+			if (params.type && tool.type !== params.type) tool = this._tools[params.type] ?? { type: params.type };
+			for (const k in params) tool[k] = params[k];
+			this._updateState({ tool });
 		},
 	};
 	const saved = [];
 	outer.window.__zoteroShapesSave = (json) => saved.push(json);
-	return { owin: outer.window, iwin, reader, added, saved };
+	return { owin: outer.window, iwin, reader, added, saved, getUndos: () => undos, getFocused: () => focused };
 }
 
 function pointer(win, target, type, x, y, extra = {}) {
@@ -521,18 +610,27 @@ test("in a reader: the button, a drawn line saved as ink, the tool switched off 
 	assert.ok(!Object.prototype.hasOwnProperty.call(reader, "_updateState") || reader._updateState.toString().includes("this._state = "), "the reader is left as it was");
 });
 
-test("in a reader: palette choices apply and are saved; Escape ends drawing", () => {
-	const { owin, iwin, reader, added, saved } = fakeReader();
+test("in a reader: palette choices apply and are saved; Escape closes popovers then ends drawing", () => {
+	const { owin, iwin, reader, added, saved, getUndos, getFocused } = fakeReader();
 	const controller = new ShapesController(owin, reader);
+	// Default Add Text style (black, 6 pt) is applied automatically on tab open!
+	assert.equal(reader._tools.text.color, "#000000");
+	assert.equal(reader._tools.text.size, 6);
+
 	controller.activate();
 	const palette = owin.document.getElementById("zotero-shapes-palette");
 	palette.querySelector('[data-tool="rect"]').click();
+	palette.querySelector('[data-popover="stroke"] .zs-pill-btn').click();
 	palette.querySelector('[data-color="#ff6666"]').click();
-	const fillWrap = palette.querySelector('.zs-select-wrap[data-key="fill"]');
-	fillWrap.querySelector(".zs-select-btn").click();
-	fillWrap.querySelector('.zs-select-item[data-value="#ff6666"]').click();
+	palette.querySelector('[data-popover="fill"] .zs-pill-btn').click();
+	palette.querySelector('[data-fill="#ff6666"]').click();
 	assert.equal(JSON.parse(saved.at(-1)).style.fill, "#ff6666");
 	assert.equal(JSON.parse(saved.at(-1)).tool, "rect");
+
+	// First Escape closes the open Fill popover without exiting Shapes.
+	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+	assert.ok(controller.isActive);
+	assert.equal(palette.querySelector('[data-popover-panel="fill"]').dataset.open, "false");
 
 	const overlay = iwin.document.querySelector(".zotero-shapes-overlay");
 	pointer(iwin, overlay, "pointerdown", 200, 200);
@@ -541,14 +639,65 @@ test("in a reader: palette choices apply and are saved; Escape ends drawing", ()
 	assert.equal(added[0].color, "#ff6666");
 	assert.ok(added[0].position.paths.length > 10);
 
-	// A polyline half drawn: the first Escape drops it, the second ends drawing.
+	// Cmd+Z forwards undo right inside Shapes mode.
+	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { key: "z", metaKey: true, bubbles: true, cancelable: true }));
+	assert.equal(getUndos(), 1);
+
+	// A polyline half drawn: right-click finishes open, or Escape drops it then second Escape exits.
 	palette.querySelector('[data-tool="polyline"]').click();
 	pointer(iwin, overlay, "pointerdown", 200, 200);
 	pointer(iwin, overlay, "pointerup", 200, 200);
+	assert.ok(overlay.querySelector(".zs-vertex"), "vertex handle shown while placing");
 	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
 	assert.ok(controller.isActive);
 	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
 	assert.ok(!controller.isActive);
+	assert.ok(getFocused() >= 1, "focus restored to reader view on exit");
+	controller.destroy();
+});
+
+test("in a reader: keyboard shortcuts, unpinned auto-exit, and Add Text popover & sync", () => {
+	const { owin, iwin, reader, added, saved } = fakeReader();
+	const controller = new ShapesController(owin, reader);
+
+	// Option+D toggles Shapes on.
+	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { code: "KeyD", altKey: true, bubbles: true, cancelable: true }));
+	assert.ok(controller.isActive);
+
+	// Studio shortcuts: A -> arrow, ] -> width 3, D -> dashed, Q -> unpin.
+	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true }));
+	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { key: "]", bubbles: true, cancelable: true }));
+	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { key: "d", bubbles: true, cancelable: true }));
+	iwin.dispatchEvent(new iwin.KeyboardEvent("keydown", { key: "q", bubbles: true, cancelable: true }));
+	const cur = JSON.parse(saved.at(-1));
+	assert.equal(cur.tool, "arrow");
+	assert.equal(cur.style.width, 3);
+	assert.equal(cur.style.dash, "dashed");
+	assert.equal(cur.pinned, false);
+
+	// Unpinned: drawing one arrow saves it and exits Shapes mode.
+	const overlay = iwin.document.querySelector(".zotero-shapes-overlay");
+	pointer(iwin, overlay, "pointerdown", 100, 200);
+	pointer(iwin, overlay, "pointerup", 300, 200);
+	assert.equal(added.length, 1);
+	assert.ok(!controller.isActive, "exited automatically after one shape when unpinned");
+
+	// Re-open, switch Add Text default to Remember mode, then change Zotero's text tool.
+	controller.activate();
+	const palette = owin.document.getElementById("zotero-shapes-palette");
+	palette.querySelector('[data-popover="text"] .zs-pill-btn').click();
+	palette.querySelector('[data-text-mode="remember"]').click();
+	palette.querySelector('[data-action="use-text"]').click();
+	assert.ok(!controller.isActive);
+	assert.equal(reader._state.tool.type, "text");
+
+	reader.setTool({ color: "#ff6666", size: 8 });
+	assert.deepEqual(JSON.parse(saved.at(-1)).text, { mode: "remember", color: "#ff6666", size: 8 });
+
+	// Cross-tab sync updates this tab's Add Text tool too.
+	controller.onSettingsSync(JSON.stringify({ text: { mode: "fixed", color: "#000000", size: 6 } }));
+	assert.equal(reader._tools.text.color, "#000000");
+	assert.equal(reader._tools.text.size, 6);
 	controller.destroy();
 });
 

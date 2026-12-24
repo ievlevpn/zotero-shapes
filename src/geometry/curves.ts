@@ -27,6 +27,35 @@ export function rectangle(a: Point, b: Point): Point[] {
 	return [a, [b[0], a[1]], b, [a[0], b[1]]];
 }
 
+/** A rectangle with quarter-circle rounded corners, as a closed ring. */
+export function roundedRectangle(a: Point, b: Point, radius?: number): Point[] {
+	const x0 = Math.min(a[0], b[0]);
+	const x1 = Math.max(a[0], b[0]);
+	const y0 = Math.min(a[1], b[1]);
+	const y1 = Math.max(a[1], b[1]);
+	const w = x1 - x0;
+	const h = y1 - y0;
+	const r = Math.min(radius ?? Math.min(8, Math.min(w, h) * 0.22), w / 2, h / 2);
+	if (r <= 0.1) return rectangle(a, b);
+	const step = r > TOLERANCE ? 2 * Math.acos(1 - TOLERANCE / r) : Math.PI / 4;
+	const segs = Math.max(3, Math.min(24, Math.ceil((Math.PI / 2) / step)));
+	// Four corner arcs in counter-clockwise order around the box.
+	const corners: Array<[number, number, number]> = [
+		[x1 - r, y1 - r, 0],
+		[x0 + r, y1 - r, Math.PI / 2],
+		[x0 + r, y0 + r, Math.PI],
+		[x1 - r, y0 + r, (3 * Math.PI) / 2],
+	];
+	const ring: Point[] = [];
+	for (const [cx, cy, start] of corners) {
+		for (let i = 0; i <= segs; i++) {
+			const t = start + ((Math.PI / 2) * i) / segs;
+			ring.push([cx + r * Math.cos(t), cy + r * Math.sin(t)]);
+		}
+	}
+	return ring;
+}
+
 /* A smooth curve through every point: centripetal Catmull–Rom, which unlike
  * the uniform kind never loops or overshoots between points that are close
  * together. Closed, it runs on through the first point back to the start. */

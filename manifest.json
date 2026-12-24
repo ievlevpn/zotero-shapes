@@ -1,8 +1,8 @@
 {
 	"manifest_version": 2,
 	"name": "Shapes",
-	"version": "0.1.0",
-	"description": "Lines, arrows, curves, rectangles and ellipses, filled or not, dashed or dotted, drawn on PDFs in Zotero's reader. Every shape is an ordinary ink annotation, so it syncs and exports like one.",
+	"version": "0.2.0",
+	"description": "Minimal geometric shapes for Zotero's PDF reader — lines, arrows, curves, rectangles and ellipses saved as ordinary ink annotations — plus persistent Add Text defaults.",
 	"homepage_url": "https://github.com/ievlevpn/zotero-shapes",
 	"author": "Pavel Ievlev",
 	"icons": {

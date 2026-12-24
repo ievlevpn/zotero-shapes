@@ -27,6 +27,13 @@ function install() {
 	};
 
 	window.__zoteroShapes = {
+		onSettingsSync(json: string) {
+			try {
+				controller?.onSettingsSync(json);
+			} catch (e) {
+				console.error("zotero-shapes:", e);
+			}
+		},
 		uninstall() {
 			window.clearTimeout(timer);
 			try {

@@ -28,21 +28,30 @@ const SNAP_PIXELS = 8;
 const STYLE = `
 .${ROOT_CLASS} { position: fixed; z-index: 2147483000; cursor: crosshair; touch-action: none; user-select: none; outline: none; }
 .${ROOT_CLASS} svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-.${ROOT_CLASS} .zs-snap { fill: none; stroke: #2ea8e5; stroke-width: 1.5; }
+.${ROOT_CLASS} .zs-snap { fill: rgba(46, 168, 229, 0.16); stroke: #2ea8e5; stroke-width: 1.75; }
+.${ROOT_CLASS} .zs-vertex { fill: #ffffff; stroke: #2ea8e5; stroke-width: 1.75; }
+.${ROOT_CLASS} .zs-vertex-first { fill: #ffffff; stroke: #2ea8e5; stroke-width: 2; }
+.${ROOT_CLASS} .zs-close-ring { fill: rgba(46, 168, 229, 0.2); stroke: #2ea8e5; stroke-width: 2; }
+.${ROOT_CLASS} .zs-hud { position: absolute; pointer-events: none; padding: 2px 7px; border-radius: 999px;
+	background: rgba(20, 22, 28, 0.84); color: #f5f7fa; font: 500 11px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+	letter-spacing: 0.01em; box-shadow: 0 2px 8px rgba(0,0,0,0.22); backdrop-filter: blur(8px); white-space: nowrap; }
 `;
 
 export type OverlayContext = {
 	style(): Style;
 	tool(): Shape["kind"];
 	commit(view: PdfView, pageIndex: number, shape: Shape): void;
+	onPlacingChange?(placing: boolean): void;
 };
 
 export class Overlay {
 	readonly drawing: Drawing;
 	private root: HTMLDivElement;
 	private svg: SVGSVGElement;
+	private hud: HTMLDivElement;
 	private teardown: Array<() => void> = [];
 	private frame = 0;
+	private wasPlacing = false;
 
 	constructor(readonly view: PdfView, private ctx: OverlayContext) {
 		const doc = view.doc;
@@ -58,7 +67,10 @@ export class Overlay {
 		this.root.className = ROOT_CLASS;
 		this.root.tabIndex = -1;
 		this.svg = doc.createElementNS(SVG, "svg") as SVGSVGElement;
-		this.root.append(this.svg);
+		this.hud = doc.createElement("div");
+		this.hud.className = "zs-hud";
+		this.hud.style.display = "none";
+		this.root.append(this.svg, this.hud);
 		doc.body.append(this.root);
 		this.layout();
 
@@ -75,7 +87,15 @@ export class Overlay {
 			this.render();
 		});
 		on(this.root, "wheel", (e: WheelEvent) => this.onWheel(e), { passive: false });
-		on(this.root, "contextmenu", (e: Event) => e.preventDefault());
+		on(this.root, "contextmenu", (e: Event) => {
+			e.preventDefault();
+			if (this.drawing.placing) {
+				const finished = this.drawing.finishOpen();
+				if (finished) this.finish(finished);
+				this.syncPlacing();
+				this.render();
+			}
+		});
 		on(this.root, "dblclick", (e: Event) => e.preventDefault());
 
 		const container = view.container();
@@ -116,6 +136,7 @@ export class Overlay {
 
 	cancel() {
 		this.drawing.cancel();
+		this.syncPlacing();
 		this.render();
 	}
 
@@ -123,8 +144,19 @@ export class Overlay {
 	key(event: KeyboardEvent): boolean {
 		const { handled, finished } = this.drawing.key(event.key);
 		if (finished) this.finish(finished);
-		if (handled) this.render();
+		if (handled) {
+			this.syncPlacing();
+			this.render();
+		}
 		return handled;
+	}
+
+	private syncPlacing() {
+		const now = this.drawing.placing;
+		if (now !== this.wasPlacing) {
+			this.wasPlacing = now;
+			this.ctx.onPlacingChange?.(now);
+		}
 	}
 
 	private onDown(event: PointerEvent) {
@@ -137,6 +169,7 @@ export class Overlay {
 		this.root.setPointerCapture?.(event.pointerId);
 		const finished = this.drawing.down(pageIndex, this.view.toPdf(pageIndex, event.clientX, event.clientY), mods(event));
 		if (finished) this.finish(finished);
+		this.syncPlacing();
 		this.render();
 	}
 
@@ -155,6 +188,7 @@ export class Overlay {
 		if (pageIndex === null) return;
 		const finished = this.drawing.up(this.view.toPdf(pageIndex, event.clientX, event.clientY), mods(event));
 		if (finished) this.finish(finished);
+		this.syncPlacing();
 		this.render();
 	}
 
@@ -203,7 +237,10 @@ export class Overlay {
 		const doc = this.view.doc;
 		const preview = this.drawing.preview();
 		this.svg.replaceChildren();
-		if (!preview || preview.pageIndex >= this.view.pages().length) return;
+		if (!preview || preview.pageIndex >= this.view.pages().length) {
+			this.hud.style.display = "none";
+			return;
+		}
 		const { pageIndex } = preview;
 		const origin = this.root.getBoundingClientRect();
 		const local = (p: Point): Point => {
@@ -213,7 +250,10 @@ export class Overlay {
 		const pixels = this.view.scale(pageIndex);
 
 		if (preview.shape) {
-			for (const part of toInk(preview.shape, this.ctx.style())) {
+			const style = preview.shape.kind === "line"
+				? { ...this.ctx.style(), heads: "none" as const }
+				: this.ctx.style();
+			for (const part of toInk(preview.shape, style)) {
 				const path = doc.createElementNS(SVG, "path");
 				path.setAttribute("d", part.paths.map((line) => svgPath(line.map(local))).join(""));
 				path.setAttribute("fill", "none");
@@ -224,19 +264,56 @@ export class Overlay {
 				this.svg.append(path);
 			}
 		}
-		if (preview.snapped) {
+
+		// Placed vertex handles for polyline & curve.
+		if (preview.vertices?.length) {
+			if (preview.closing) {
+				const [fx, fy] = local(preview.vertices[0]);
+				const closeRing = doc.createElementNS(SVG, "circle");
+				closeRing.setAttribute("class", "zs-close-ring");
+				closeRing.setAttribute("cx", String(fx));
+				closeRing.setAttribute("cy", String(fy));
+				closeRing.setAttribute("r", "7");
+				this.svg.append(closeRing);
+			}
+			for (let i = 0; i < preview.vertices.length; i++) {
+				const [vx, vy] = local(preview.vertices[i]);
+				const dot = doc.createElementNS(SVG, "circle");
+				dot.setAttribute("class", i === 0 ? "zs-vertex zs-vertex-first" : "zs-vertex");
+				dot.setAttribute("cx", String(vx));
+				dot.setAttribute("cy", String(vy));
+				dot.setAttribute("r", i === 0 ? "4" : "3.2");
+				this.svg.append(dot);
+			}
+		}
+
+		if (preview.snapped && !preview.closing) {
 			const [x, y] = local(preview.cursor);
 			const ring = doc.createElementNS(SVG, "circle");
 			ring.setAttribute("class", "zs-snap");
 			ring.setAttribute("cx", String(x));
 			ring.setAttribute("cy", String(y));
-			ring.setAttribute("r", "5");
+			ring.setAttribute("r", "5.5");
 			this.svg.append(ring);
+		}
+
+		if (preview.badge) {
+			const [cx, cy] = local(preview.cursor);
+			this.hud.textContent = preview.badge;
+			this.hud.style.display = "block";
+			this.hud.style.left = `${Math.max(6, Math.min(origin.width - 90, cx + 14))}px`;
+			this.hud.style.top = `${Math.max(6, Math.min(origin.height - 28, cy + 14))}px`;
+		} else {
+			this.hud.style.display = "none";
 		}
 	}
 }
 
-const mods = (event: MouseEvent) => ({ shift: event.shiftKey, alt: event.altKey });
+const mods = (event: MouseEvent) => ({
+	shift: event.shiftKey,
+	alt: event.altKey,
+	center: event.ctrlKey || event.metaKey,
+});
 
 function svgPath(points: Point[]): string {
 	if (!points.length) return "";

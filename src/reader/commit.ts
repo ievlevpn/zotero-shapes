@@ -40,8 +40,9 @@ export function inkAnnotations(view: PdfView, pageIndex: number, shape: Shape, s
 /** Save a shape; returns how many annotations it took. */
 export function commitShape(reader: any, view: PdfView, pageIndex: number, shape: Shape, style: Style): number {
 	const manager = reader._annotationManager;
+	const effective = shape.kind === "line" ? { ...style, heads: "none" as const } : style;
 	let added = 0;
-	for (const annotation of inkAnnotations(view, pageIndex, shape, style)) {
+	for (const annotation of inkAnnotations(view, pageIndex, shape, effective)) {
 		if (manager.addAnnotation(annotation)) added++;
 	}
 	return added;

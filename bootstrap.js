@@ -28,7 +28,12 @@ function saveSettings(json) {
 	for (const reader of Zotero.Reader._readers || []) {
 		try {
 			const content = reader._iframeWindow && reader._iframeWindow.wrappedJSObject;
-			if (content) content.__zoteroShapesSettings = json;
+			if (content) {
+				content.__zoteroShapesSettings = json;
+				if (content.__zoteroShapes && typeof content.__zoteroShapes.onSettingsSync === "function") {
+					content.__zoteroShapes.onSettingsSync(json);
+				}
+			}
 		} catch (e) { /* a tab mid-close */ }
 	}
 }

@@ -1,34 +1,47 @@
 /* What the pointer does with each tool, apart from any DOM: points in, a
  * shape out.
  *
- * Line, rectangle and ellipse are dragged out. Polyline and curve are placed
- * a point per click: a click on the first point closes the shape, a second
- * click on the last point (a double click) or Enter ends it open, Backspace
- * takes back the last point, Escape drops the lot.
+ * Line, arrow, rectangle and ellipse are dragged out. Polyline and curve are
+ * placed a point per click: a click on the first point closes the shape, a
+ * second click on the last point (a double click), right-click, or Enter ends
+ * it open, Backspace takes back the last point, Escape drops the lot.
  *
- * Shift constrains: a line to 15° steps, a rectangle to a square, an ellipse
- * to a circle, a polyline's next segment to 15° steps from the last point.
+ * Shift constrains: a line/arrow to 15° steps, a rectangle to a square, an
+ * ellipse to a circle, a polyline's next segment to 15° steps from the last
+ * point. Ctrl/Cmd while dragging a rectangle or ellipse draws from its center.
  * Otherwise points snap to what is already drawn nearby, unless Alt is held.
  */
 import { Shape, ShapeKind } from "src/geometry/shapes";
 import { nearest, snapAngle, squareCorner } from "src/geometry/snap";
 import { dist, Point } from "src/geometry/vec";
 
-export type Modifiers = { shift?: boolean; alt?: boolean };
+export type Modifiers = { shift?: boolean; alt?: boolean; center?: boolean };
 
 export type Snapper = (pageIndex: number, p: Point) => Point[];
 
 /** A shape that is done, and the page it is on. */
 export type Finished = { pageIndex: number; shape: Shape };
 
-export type Preview = { pageIndex: number; shape: Shape | null; cursor: Point; snapped: boolean };
+export type Preview = {
+	pageIndex: number;
+	shape: Shape | null;
+	cursor: Point;
+	snapped: boolean;
+	/** Placed vertices when drawing a polyline or curve. */
+	vertices?: Point[];
+	/** True when hovering the first vertex to close a polyline or curve. */
+	closing?: boolean;
+	/** Short live hint shown near the cursor when constrained or snapping. */
+	badge?: string | null;
+};
 
 type State =
 	| { kind: "idle" }
-	| { kind: "dragging"; pageIndex: number; anchor: Point; current: Point; snapped: boolean }
-	| { kind: "placing"; pageIndex: number; points: Point[]; cursor: Point; snapped: boolean };
+	| { kind: "dragging"; pageIndex: number; anchor: Point; current: Point; snapped: boolean; shift: boolean; center: boolean }
+	| { kind: "placing"; pageIndex: number; points: Point[]; cursor: Point; snapped: boolean; shift: boolean };
 
-const DRAGGED: ShapeKind[] = ["line", "rect", "ellipse"];
+const DRAGGED: ShapeKind[] = ["line", "arrow", "rect", "ellipse"];
+const BOX_TOOLS: ShapeKind[] = ["rect", "ellipse"];
 
 export class Drawing {
 	private state: State = { kind: "idle" };
@@ -52,6 +65,10 @@ export class Drawing {
 		return this.state.kind !== "idle";
 	}
 
+	get placing() {
+		return this.state.kind === "placing";
+	}
+
 	cancel() {
 		this.state = { kind: "idle" };
 	}
@@ -61,14 +78,19 @@ export class Drawing {
 		this.cancel();
 	}
 
+	/** Finish an in-progress polyline or curve open (e.g. on right-click). */
+	finishOpen(): Finished | null {
+		return this.finish(false);
+	}
+
 	/** A press. Returns the shape it finishes, if it does. */
 	down(pageIndex: number, p: Point, mods: Modifiers = {}): Finished | null {
 		const state = this.state;
 		if (state.kind === "idle") {
 			const [point, snapped] = this.snap(pageIndex, p, mods, null);
 			this.state = DRAGGED.includes(this.tool)
-				? { kind: "dragging", pageIndex, anchor: point, current: point, snapped }
-				: { kind: "placing", pageIndex, points: [point], cursor: point, snapped };
+				? { kind: "dragging", pageIndex, anchor: point, current: point, snapped, shift: !!mods.shift, center: !!mods.center }
+				: { kind: "placing", pageIndex, points: [point], cursor: point, snapped, shift: !!mods.shift };
 			return null;
 		}
 		if (state.kind !== "placing") return null;
@@ -79,6 +101,7 @@ export class Drawing {
 		if (dist(point, state.points[state.points.length - 1]) <= tolerance) return this.finish(false);
 		state.points.push(point);
 		state.cursor = point;
+		state.shift = !!mods.shift;
 		return null;
 	}
 
@@ -86,9 +109,12 @@ export class Drawing {
 		const state = this.state;
 		if (state.kind === "dragging") {
 			[state.current, state.snapped] = this.constrain(state.pageIndex, state.anchor, p, mods);
+			state.shift = !!mods.shift;
+			state.center = !!mods.center;
 		} else if (state.kind === "placing") {
 			const last = state.points[state.points.length - 1];
 			[state.cursor, state.snapped] = this.snap(state.pageIndex, p, mods, last);
+			state.shift = !!mods.shift;
 		} else if (pageIndex !== undefined) {
 			const [cursor, snapped] = this.snap(pageIndex, p, mods, null);
 			this.hover = { pageIndex, cursor, snapped };
@@ -105,10 +131,11 @@ export class Drawing {
 		const state = this.state;
 		if (state.kind !== "dragging") return null;
 		[state.current] = this.constrain(state.pageIndex, state.anchor, p, mods);
-		const shape: Shape = { kind: this.tool, points: [state.anchor, state.current] };
-		const big = this.tool === "line"
-			? dist(state.anchor, state.current) > this.tolerance() / 2
-			: Math.abs(state.anchor[0] - state.current[0]) > 0.5 && Math.abs(state.anchor[1] - state.current[1]) > 0.5;
+		const corners = this.dragCorners(state.anchor, state.current, !!mods.center);
+		const shape: Shape = { kind: this.tool, points: corners };
+		const big = this.tool === "line" || this.tool === "arrow"
+			? dist(corners[0], corners[1]) > this.tolerance() / 2
+			: Math.abs(corners[0][0] - corners[1][0]) > 0.5 && Math.abs(corners[0][1] - corners[1][1]) > 0.5;
 		this.state = { kind: "idle" };
 		return big ? { pageIndex: state.pageIndex, shape } : null;
 	}
@@ -134,24 +161,58 @@ export class Drawing {
 	preview(): Preview | null {
 		const state = this.state;
 		if (state.kind === "dragging") {
+			const corners = this.dragCorners(state.anchor, state.current, state.center);
 			return {
 				pageIndex: state.pageIndex,
-				shape: { kind: this.tool, points: [state.anchor, state.current] },
+				shape: { kind: this.tool, points: corners },
 				cursor: state.current,
 				snapped: state.snapped,
+				badge: this.dragBadge(state.anchor, state.current, state.shift, state.center, state.snapped),
 			};
 		}
 		if (state.kind === "placing") {
 			const closing = state.points.length >= 3 && dist(state.cursor, state.points[0]) <= this.tolerance();
 			const points = closing ? state.points : [...state.points, state.cursor];
+			const last = state.points[state.points.length - 1];
+			const badge = closing
+				? "Close"
+				: state.shift && dist(last, state.cursor) > 1
+					? formatAngle(last, state.cursor)
+					: null;
 			return {
 				pageIndex: state.pageIndex,
 				shape: { kind: this.tool, points, closed: closing },
 				cursor: state.cursor,
 				snapped: state.snapped || closing,
+				vertices: state.points.slice(),
+				closing,
+				badge,
 			};
 		}
-		return this.hover && { ...this.hover, shape: null };
+		return this.hover && { ...this.hover, shape: null, badge: null };
+	}
+
+	private dragCorners(anchor: Point, current: Point, center: boolean): [Point, Point] {
+		if (center && BOX_TOOLS.includes(this.tool)) {
+			return [
+				[2 * anchor[0] - current[0], 2 * anchor[1] - current[1]],
+				current,
+			];
+		}
+		return [anchor, current];
+	}
+
+	private dragBadge(anchor: Point, current: Point, shift: boolean, center: boolean, snapped: boolean): string | null {
+		if (dist(anchor, current) < 1) return null;
+		if (this.tool === "line" || this.tool === "arrow") {
+			if (shift) return formatAngle(anchor, current);
+			return snapped ? "Snap" : null;
+		}
+		const parts: string[] = [];
+		if (shift) parts.push(this.tool === "rect" ? "Square" : "Circle");
+		if (center) parts.push("Center");
+		if (parts.length) return parts.join(" · ");
+		return snapped ? "Snap" : null;
 	}
 
 	private finish(closed: boolean): Finished | null {
@@ -173,7 +234,13 @@ export class Drawing {
 	}
 
 	private constrain(pageIndex: number, anchor: Point, p: Point, mods: Modifiers): [Point, boolean] {
-		if (mods.shift) return [this.tool === "line" ? snapAngle(anchor, p) : squareCorner(anchor, p), false];
+		if (mods.shift) return [this.tool === "line" || this.tool === "arrow" ? snapAngle(anchor, p) : squareCorner(anchor, p), false];
 		return this.snap(pageIndex, p, mods, null);
 	}
+}
+
+function formatAngle(a: Point, b: Point): string {
+	let deg = Math.round((Math.atan2(b[1] - a[1], b[0] - a[0]) * 180) / Math.PI);
+	deg = ((deg % 360) + 360) % 360;
+	return `${deg}°`;
 }
