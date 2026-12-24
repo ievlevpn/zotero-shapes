@@ -546,7 +546,7 @@ export class Palette {
 		// Pin toggle (stay active vs draw-one-and-exit)
 		this.pinBtn = this.iconBtn(
 			"Keep tool active (Q) — unpin to exit after one shape",
-			`<path d="M12.5 3.5l4 4-3.5 3.5v3l-2-2-4 4-1-1 4-4-2-2h3z"/>`,
+			`<path d="M12 3.5l4.5 4.5"/><path d="M13 4.5l-3 3H6.5l6 6V10l3-3"/><path d="M9.5 10.5L4 16"/>`,
 			() => this.set((s) => (s.pinned = !s.pinned)),
 		);
 		this.pinBtn.dataset.action = "pin";
